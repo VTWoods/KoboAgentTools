@@ -1,0 +1,360 @@
+#!/usr/bin/env python3
+"""Calibration tool for Kobo power-button and touch injection via Telnet.
+
+Supports:
+  - Interactive mode (default): prompts for KOBO_HOST and corner taps and writes .env
+  - Inspection mode (--detect [--json]): non-interactive device/env discovery for agents
+  - Non-interactive mode (--non-interactive ...): writes .env from CLI flags without stdin
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import shlex
+import struct
+import sys
+import time
+from pathlib import Path
+
+from kobo_env import (
+    ABS_MT_POSITION_X,
+    ABS_MT_POSITION_Y,
+    ABS_MT_SLOT,
+    ABS_MT_TRACKING_ID,
+    BTN_TOUCH,
+    DEFAULT_TELNET_PORT,
+    DEFAULT_TELNET_TIMEOUT,
+    EV_ABS,
+    EV_KEY,
+    EV_SYN,
+    SYN_MT_REPORT,
+    TelnetClient,
+    emit_json,
+    env_path,
+    load_env,
+    read_png_dimensions,
+    resolve_connection,
+    telnet_run,
+    validate_input_device,
+    write_env,
+)
+
+
+def parse_input_devices(text: str) -> list[dict[str, str]]:
+    devices: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            if cur:
+                devices.append(cur)
+                cur = {}
+            continue
+        if line.startswith("N: Name="):
+            cur["name"] = line.split("=", 1)[1].strip().strip('"')
+        elif line.startswith("H: Handlers="):
+            handlers = line.split("=", 1)[1].strip()
+            m = re.search(r"(event\d+)", handlers)
+            if m:
+                cur["event"] = f"/dev/input/{m.group(1)}"
+        elif line.startswith("B: EV="):
+            cur["ev"] = line.split("=", 1)[1].strip()
+        elif line.startswith("B: ABS="):
+            cur["abs"] = line.split("=", 1)[1].strip()
+    if cur:
+        devices.append(cur)
+    return [d for d in devices if "event" in d]
+
+
+def guess_devices(devices: list[dict[str, str]]) -> tuple[str, str]:
+    pwr = "/dev/input/event0"
+    touch = "/dev/input/event1"
+    for d in devices:
+        name = d.get("name", "").lower()
+        if any(k in name for k in ("gpio", "power", "key", "button")):
+            pwr = d["event"]
+        if any(k in name for k in ("touch", "elan", "cyttsp", "ft5", "goodix", "zforce", "gt9", "ilitek")):
+            touch = d["event"]
+        elif "abs" in d and touch == "/dev/input/event1":
+            touch = d["event"]
+    return pwr, touch
+
+
+def prompt(label: str, default: str) -> str:
+    ans = input(f"{label} [{default}]: ").strip()
+    return ans if ans else default
+
+
+def record_single_tap(host: str, port: int, user: str, touch_dev: str, label: str, tap_timeout: float, conn_timeout: float) -> dict:
+    """Stream hex-encoded 16-byte input_event records over Telnet until one tap completes."""
+    print(f"\n>>> Tap once near the {label} of the Kobo screen (timeout {int(tap_timeout)}s)...")
+    xs: list[int] = []
+    ys: list[int] = []
+    saw_tracking_id = False
+    saw_mt_slot = False
+    saw_mt_report = False
+    saw_touch_down = False
+    deadline = time.monotonic() + tap_timeout
+
+    with TelnetClient(host, port, user, timeout=conn_timeout) as client:
+        # Use BusyBox hexdump so binary input_event structs arrive as clean 32-hex-char ASCII lines
+        client.send_raw(f"hexdump -v -e '16/1 \"%02x\" \"\\n\"' {shlex.quote(touch_dev)}\n".encode("utf-8"))
+        buf = ""
+        try:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise RuntimeError(f"Timed out after {tap_timeout}s waiting for {label} tap")
+                chunk = client._read_available(min(0.25, remaining))
+                if not chunk:
+                    continue
+                buf += chunk.decode("ascii", errors="ignore")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    line = line.strip()
+                    if len(line) != 32 or not re.fullmatch(r"[0-9a-fA-F]{32}", line):
+                        continue
+                    _, _, typ, code, val = struct.unpack("<IIHHi", bytes.fromhex(line))
+                    if typ == EV_ABS:
+                        if code == ABS_MT_POSITION_X:
+                            xs.append(val)
+                            saw_touch_down = True
+                        elif code == ABS_MT_POSITION_Y:
+                            ys.append(val)
+                            saw_touch_down = True
+                        elif code == ABS_MT_SLOT:
+                            saw_mt_slot = True
+                        elif code == ABS_MT_TRACKING_ID:
+                            saw_tracking_id = True
+                            if val >= 0:
+                                saw_touch_down = True
+                            elif val == -1 and saw_touch_down and xs and ys:
+                                return _finish_tap(label, xs, ys, saw_tracking_id, saw_mt_slot, saw_mt_report)
+                    elif typ == EV_KEY and code == BTN_TOUCH:
+                        if val == 1:
+                            saw_touch_down = True
+                        elif val == 0 and saw_touch_down and xs and ys:
+                            return _finish_tap(label, xs, ys, saw_tracking_id, saw_mt_slot, saw_mt_report)
+                    elif typ == EV_SYN and code == SYN_MT_REPORT:
+                        saw_mt_report = True
+        finally:
+            try:
+                client.send_raw(b"\x03")
+            except Exception:
+                pass
+
+
+def _finish_tap(label: str, xs: list[int], ys: list[int], saw_tracking_id: bool, saw_mt_slot: bool, saw_mt_report: bool) -> dict:
+    x, y = xs[0], ys[0]
+    protocol = "A" if (saw_mt_report and not saw_mt_slot) else ("B" if (saw_mt_slot or saw_tracking_id) else "A")
+    print(f"    Recorded {label}: raw_x={x}, raw_y={y} (MT Protocol {protocol})")
+    return {"x": x, "y": y, "protocol": protocol}
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Calibrate Kobo Telnet power and touch input into .env")
+    parser.add_argument("--detect", action="store_true", help="Inspect Kobo input devices over Telnet and .env without modifying anything")
+    parser.add_argument("--non-interactive", action="store_true", help="Write .env directly from CLI flags without prompting")
+    parser.add_argument("--host", help="Kobo IP or hostname (e.g. 10.0.0.99)")
+    parser.add_argument("--port", type=int, help=f"Kobo Telnet port (default: {DEFAULT_TELNET_PORT})")
+    parser.add_argument("--user", help="Kobo login user (default: root)")
+    parser.add_argument("--shot", type=Path, help="PNG screenshot to auto-detect SCREEN_W/SCREEN_H")
+    parser.add_argument("--pwr-dev", help="Power button input device (e.g. /dev/input/event0)")
+    parser.add_argument("--touch-dev", help="Touchscreen input device (e.g. /dev/input/event1)")
+    parser.add_argument("--protocol", choices=["A", "B"], help="Multi-touch protocol (A or B)")
+    parser.add_argument("--screen-w", type=int, help="Screenshot width in pixels")
+    parser.add_argument("--screen-h", type=int, help="Screenshot height in pixels")
+    parser.add_argument("--raw-max-x", type=int, help="Touch controller max raw X")
+    parser.add_argument("--raw-max-y", type=int, help="Touch controller max raw Y")
+    parser.add_argument("--swap-xy", type=int, choices=[0, 1], help="Swap X/Y axes (0 or 1)")
+    parser.add_argument("--invert-x", type=int, choices=[0, 1], help="Invert X axis (0 or 1)")
+    parser.add_argument("--invert-y", type=int, choices=[0, 1], help="Invert Y axis (0 or 1)")
+    parser.add_argument("--tap-timeout", type=float, default=30.0, help="Timeout per interactive corner tap in seconds (default: 30)")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TELNET_TIMEOUT, help=f"Telnet timeout in seconds (default: {DEFAULT_TELNET_TIMEOUT})")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = parser.parse_args()
+
+    try:
+        existing = load_env()
+        p = env_path()
+
+        if args.detect:
+            host, port, user = resolve_connection(host=args.host, port=args.port, user=args.user)
+            out, _ = telnet_run("cat /proc/bus/input/devices", host=host, port=port, user=user, timeout=args.timeout)
+            devices = parse_input_devices(out)
+            guess_pwr, guess_touch = guess_devices(devices)
+            payload = {
+                "ok": True,
+                "host": host,
+                "port": port,
+                "env_path": str(p),
+                "env_exists": p.is_file(),
+                "env": existing,
+                "devices": devices,
+                "guessed_pwr_dev": guess_pwr,
+                "guessed_touch_dev": guess_touch,
+            }
+            if args.json:
+                emit_json(payload)
+            else:
+                print(f".env path: {p} ({'exists' if p.is_file() else 'missing'})")
+                print(f"KOBO_HOST: {host}:{port}")
+                print("Detected input devices:")
+                for d in devices:
+                    print(f"  {d['event']:18s}  {d.get('name', '(unnamed)')}")
+                print(f"Guessed PWR_DEV={guess_pwr}, TOUCH_DEV={guess_touch}")
+            return 0
+
+        if args.non_interactive:
+            shot_dims = read_png_dimensions(args.shot) if args.shot else None
+            updates: dict[str, str | int] = {}
+            if args.host:
+                updates["KOBO_HOST"] = args.host
+            if args.port is not None:
+                updates["KOBO_PORT"] = args.port
+            if args.user:
+                updates["KOBO_USER"] = args.user
+            if args.pwr_dev:
+                updates["PWR_DEV"] = validate_input_device(args.pwr_dev, "PWR_DEV")
+            if args.touch_dev:
+                updates["TOUCH_DEV"] = validate_input_device(args.touch_dev, "TOUCH_DEV")
+            if args.protocol:
+                updates["MT_PROTOCOL"] = args.protocol
+            if args.screen_w is not None:
+                updates["SCREEN_W"] = args.screen_w
+            elif shot_dims:
+                updates["SCREEN_W"] = shot_dims[0]
+            if args.screen_h is not None:
+                updates["SCREEN_H"] = args.screen_h
+            elif shot_dims:
+                updates["SCREEN_H"] = shot_dims[1]
+            if args.raw_max_x is not None:
+                updates["RAW_MAX_X"] = args.raw_max_x
+            if args.raw_max_y is not None:
+                updates["RAW_MAX_Y"] = args.raw_max_y
+            if args.swap_xy is not None:
+                updates["SWAP_XY"] = args.swap_xy
+            if args.invert_x is not None:
+                updates["INVERT_X"] = args.invert_x
+            if args.invert_y is not None:
+                updates["INVERT_Y"] = args.invert_y
+
+            if not updates:
+                raise RuntimeError("--non-interactive requires at least one calibration flag (e.g. --host, --pwr-dev, --touch-dev, --shot)")
+
+            out = write_env(updates)
+            if args.json:
+                emit_json({"ok": True, "env_path": str(out), "updated": updates})
+            else:
+                print(f"Saved calibration to {out}:")
+                for k, v in updates.items():
+                    print(f"  {k}={v}")
+            return 0
+
+        # Interactive mode
+        if not sys.stdin.isatty():
+            raise RuntimeError(
+                "Interactive calibration requires a TTY. Use --detect --host <ip> --json to inspect devices "
+                "or --non-interactive with explicit flags."
+            )
+
+        host = prompt("Kobo IP / hostname (KOBO_HOST)", args.host or existing.get("KOBO_HOST", ""))
+        if not host:
+            raise RuntimeError("KOBO_HOST cannot be empty.")
+        port = int(prompt("Kobo Telnet port (KOBO_PORT)", str(args.port or existing.get("KOBO_PORT", DEFAULT_TELNET_PORT))))
+        user = args.user or existing.get("KOBO_USER", "root")
+
+        print(f"Querying Kobo input devices on {host}:{port} via Telnet...")
+        out, _ = telnet_run("cat /proc/bus/input/devices", host=host, port=port, user=user, timeout=args.timeout)
+        devices = parse_input_devices(out)
+        if not devices:
+            raise RuntimeError("No /dev/input/event* devices found.")
+
+        print("\nDetected input devices:")
+        for d in devices:
+            print(f"  {d['event']:18s}  {d.get('name', '(unnamed)')}")
+
+        guess_pwr, guess_touch = guess_devices(devices)
+        pwr_dev = validate_input_device(prompt("\nPower button device (PWR_DEV)", args.pwr_dev or existing.get("PWR_DEV", guess_pwr)), "PWR_DEV")
+        touch_dev = validate_input_device(prompt("Touchscreen device (TOUCH_DEV)", args.touch_dev or existing.get("TOUCH_DEV", guess_touch)), "TOUCH_DEV")
+
+        shot_dims = None
+        if args.shot:
+            shot_dims = read_png_dimensions(args.shot)
+        elif Path("shots/00_stock_home.png").is_file():
+            shot_dims = read_png_dimensions(Path("shots/00_stock_home.png"))
+
+        default_w = str(args.screen_w or (shot_dims[0] if shot_dims else existing.get("SCREEN_W", "1264")))
+        default_h = str(args.screen_h or (shot_dims[1] if shot_dims else existing.get("SCREEN_H", "1680")))
+        if shot_dims:
+            print(f"\nDetected screenshot dimensions: {shot_dims[0]}x{shot_dims[1]}")
+
+        screen_w = int(prompt("Screenshot width in pixels (SCREEN_W)", default_w))
+        screen_h = int(prompt("Screenshot height in pixels (SCREEN_H)", default_h))
+
+        tl = record_single_tap(host, port, user, touch_dev, "TOP-LEFT corner", args.tap_timeout, args.timeout)
+        tr = record_single_tap(host, port, user, touch_dev, "TOP-RIGHT corner", args.tap_timeout, args.timeout)
+        br = record_single_tap(host, port, user, touch_dev, "BOTTOM-RIGHT corner", args.tap_timeout, args.timeout)
+
+        protocol = args.protocol or tl["protocol"]
+
+        dx_horiz = abs(tr["x"] - tl["x"])
+        dy_horiz = abs(tr["y"] - tl["y"])
+        swap_xy = 1 if dy_horiz > dx_horiz else 0
+
+        if swap_xy:
+            invert_x = 1 if tr["y"] < tl["y"] else 0
+            invert_y = 1 if br["x"] < tr["x"] else 0
+            default_raw_x = str(screen_h)
+            default_raw_y = str(screen_w)
+        else:
+            invert_x = 1 if tr["x"] < tl["x"] else 0
+            invert_y = 1 if br["y"] < tr["y"] else 0
+            default_raw_x = str(screen_w)
+            default_raw_y = str(screen_h)
+
+        print("\nInferred touch calibration:")
+        print(f"  MT_PROTOCOL = {protocol}")
+        print(f"  SWAP_XY     = {swap_xy}")
+        print(f"  INVERT_X    = {invert_x}")
+        print(f"  INVERT_Y    = {invert_y}")
+        print(f"  Observed raw X range: {min(tl['x'], tr['x'], br['x'])} .. {max(tl['x'], tr['x'], br['x'])}")
+        print(f"  Observed raw Y range: {min(tl['y'], tr['y'], br['y'])} .. {max(tl['y'], tr['y'], br['y'])}")
+
+        raw_max_x = int(prompt("Touch controller max raw X (RAW_MAX_X)", existing.get("RAW_MAX_X", default_raw_x)))
+        raw_max_y = int(prompt("Touch controller max raw Y (RAW_MAX_Y)", existing.get("RAW_MAX_Y", default_raw_y)))
+
+        updates: dict[str, str | int] = {
+            "KOBO_HOST": host,
+            "KOBO_PORT": port,
+            "KOBO_USER": user,
+            "PWR_DEV": pwr_dev,
+            "TOUCH_DEV": touch_dev,
+            "MT_PROTOCOL": protocol,
+            "SCREEN_W": screen_w,
+            "SCREEN_H": screen_h,
+            "RAW_MAX_X": raw_max_x,
+            "RAW_MAX_Y": raw_max_y,
+            "SWAP_XY": swap_xy,
+            "INVERT_X": invert_x,
+            "INVERT_Y": invert_y,
+        }
+
+        out_path = write_env(updates)
+        if args.json:
+            emit_json({"ok": True, "env_path": str(out_path), "updated": updates})
+        else:
+            print(f"\nSaved calibration to {out_path}:")
+            for k, v in updates.items():
+                print(f"  {k}={v}")
+        return 0
+    except Exception as exc:
+        if args.json:
+            emit_json({"ok": False, "error": str(exc)}, stream=sys.stderr)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

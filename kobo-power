@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+"""Inject a Kobo power-button press (and optionally capture a built-in screenshot) via Telnet.
+
+Loads KOBO_HOST, PWR_DEV (and optional KOBO_PORT=1023, KOBO_USER=root) from .env
+at the repository root. Agent-friendly: non-interactive, bounded timeouts,
+stale-screenshot detection, and optional --json output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shlex
+import sys
+import time
+from pathlib import Path
+
+from kobo_env import (
+    DEFAULT_TELNET_TIMEOUT,
+    EV_KEY,
+    EV_SYN,
+    KEY_POWER,
+    SYN_REPORT,
+    TelnetClient,
+    bytes_to_printf_hex,
+    emit_json,
+    get_env_str,
+    load_env,
+    pack_event,
+    require_env_keys,
+    resolve_connection,
+    telnet_pull,
+    validate_input_device,
+    validate_png,
+)
+
+PNG_IEND_B64 = "AAAAAElFTkSuQmCC"
+
+
+def list_screenshots(client: TelnetClient, timeout: float) -> set[str]:
+    out, _ = client.run("ls -1 /mnt/onboard/screen_*.png 2>/dev/null || true", timeout=timeout)
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+def wait_for_png_complete(client: TelnetClient, remote_path: str, deadline: float, timeout: float) -> None:
+    """Wait until Nickel finishes flushing the PNG (IEND trailer present or size stabilized)."""
+    qpath = shlex.quote(remote_path)
+    cmd = (
+        f"size=$(wc -c < {qpath} 2>/dev/null || echo 0); "
+        f"tail12=$(tail -c 12 {qpath} 2>/dev/null | "
+        f"(if command -v openssl >/dev/null 2>&1; then openssl base64 -A; else base64 | tr -d '\\n\\r'; fi) 2>/dev/null || true); "
+        f"printf '%s %s\\n' \"$size\" \"$tail12\""
+    )
+    last_size = -1
+    stable_polls = 0
+    while time.monotonic() < deadline:
+        out, _ = client.run(cmd, timeout=timeout)
+        parts = out.strip().split(None, 1)
+        try:
+            size = int(parts[0]) if parts else 0
+        except ValueError:
+            size = 0
+        tail12 = parts[1].strip() if len(parts) > 1 else ""
+        if size > 33 and tail12 == PNG_IEND_B64:
+            return
+        if size > 33 and not tail12:
+            if size == last_size:
+                stable_polls += 1
+                if stable_polls >= 2:
+                    return
+            else:
+                stable_polls = 0
+        last_size = size
+        time.sleep(0.25)
+
+
+def send_power_press(client: TelnetClient, pwr_dev: str, hold: float, timeout: float) -> None:
+    down = bytes_to_printf_hex(pack_event(EV_KEY, KEY_POWER, 1) + pack_event(EV_SYN, SYN_REPORT, 0))
+    up = bytes_to_printf_hex(pack_event(EV_KEY, KEY_POWER, 0) + pack_event(EV_SYN, SYN_REPORT, 0))
+    qdev = shlex.quote(pwr_dev)
+    _, rc = client.run(f"printf '{down}' > {qdev}", timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"Failed writing KEY_POWER down to {pwr_dev}")
+    if hold > 0:
+        time.sleep(hold)
+    _, rc = client.run(f"printf '{up}' > {qdev}", timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"Failed writing KEY_POWER up to {pwr_dev}")
+
+
+def main() -> int:
+    load_env()
+
+    parser = argparse.ArgumentParser(
+        description="Press the Kobo power button over Telnet (and optionally pull a built-in screenshot)."
+    )
+    parser.add_argument(
+        "-s", "--screenshot",
+        type=Path,
+        metavar="OUT_PNG",
+        help="Wait for a new /mnt/onboard/screen_*.png and pull it to OUT_PNG",
+    )
+    parser.add_argument("--host", default=None, help="Override Kobo IP/host (default: KOBO_HOST from .env)")
+    parser.add_argument("--port", type=int, default=None, help="Override Telnet port (default: KOBO_PORT or 1023)")
+    parser.add_argument("--device", default=None, help="Override power-button input device (default: PWR_DEV from .env)")
+    parser.add_argument("--hold", type=float, default=0.08, help="Seconds to hold power key before release (default: 0.08)")
+    parser.add_argument("--wait", type=float, default=8.0, help="Max seconds to wait for a new screenshot to finish writing (default: 8.0)")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TELNET_TIMEOUT, help=f"Telnet timeout in seconds (default: {DEFAULT_TELNET_TIMEOUT})")
+    parser.add_argument("--dry-run", action="store_true", help="Print what would be sent without connecting")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = parser.parse_args()
+
+    try:
+        needed: list[str] = []
+        if args.host is None:
+            needed.append("KOBO_HOST")
+        if args.device is None:
+            needed.append("PWR_DEV")
+        if needed:
+            require_env_keys(needed)
+
+        host, port, user = resolve_connection(host=args.host, port=args.port)
+        pwr_dev = validate_input_device(args.device or get_env_str("PWR_DEV"), "PWR_DEV")
+
+        result: dict[str, object] = {
+            "ok": True,
+            "dry_run": args.dry_run,
+            "host": host,
+            "port": port,
+            "device": pwr_dev,
+            "hold": args.hold,
+        }
+
+        if args.dry_run:
+            if args.screenshot:
+                result["screenshot"] = str(args.screenshot)
+        else:
+            newest: str | None = None
+            with TelnetClient(host, port, user, timeout=args.timeout) as client:
+                before = list_screenshots(client, args.timeout) if args.screenshot else set()
+                send_power_press(client, pwr_dev, args.hold, args.timeout)
+                if args.screenshot:
+                    deadline = time.monotonic() + max(args.wait, 0.5)
+                    while time.monotonic() < deadline:
+                        after = list_screenshots(client, args.timeout)
+                        created = sorted(after - before)
+                        if created:
+                            newest = created[-1]
+                            break
+                        time.sleep(0.25)
+                    if not newest:
+                        raise RuntimeError(
+                            f"No new /mnt/onboard/screen_*.png appeared within {args.wait}s. "
+                            "Ensure [FeatureSettings] Screenshots=true is enabled and Nickel is running."
+                        )
+                    wait_for_png_complete(client, newest, max(deadline, time.monotonic() + 2.0), args.timeout)
+            if args.screenshot and newest:
+                tmp_path = args.screenshot.with_name(f".{args.screenshot.name}.tmp")
+                last_err: Exception | None = None
+                dims: tuple[int, int] | None = None
+                try:
+                    for attempt in range(2):
+                        telnet_pull(newest, tmp_path, host=host, port=port, user=user, timeout=max(args.timeout, 30.0))
+                        try:
+                            dims = validate_png(tmp_path)
+                            break
+                        except ValueError as exc:
+                            last_err = exc
+                            if attempt == 0:
+                                time.sleep(0.6)
+                    if dims is None:
+                        raise RuntimeError(f"Pulled screenshot {newest} is invalid/incomplete: {last_err}")
+                    tmp_path.replace(args.screenshot)
+                finally:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                result["screenshot"] = str(args.screenshot)
+                result["remote_screenshot"] = newest
+                result["width"], result["height"] = dims
+
+        if args.json:
+            emit_json(result)
+        elif args.dry_run:
+            msg = f"[dry-run] Would send KEY_POWER({KEY_POWER}) to {host}:{port} {pwr_dev} (hold={args.hold}s)"
+            if args.screenshot:
+                msg += f" and pull new screenshot to {args.screenshot}"
+            print(msg)
+        elif args.screenshot:
+            print(f"Saved screenshot: {args.screenshot} (from {result['remote_screenshot']})")
+        return 0
+    except Exception as exc:
+        if args.json:
+            emit_json({"ok": False, "error": str(exc)}, stream=sys.stderr)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

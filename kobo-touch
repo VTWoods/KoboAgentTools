@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+"""Inject a calibrated touchscreen tap on a Kobo device via Telnet.
+
+Loads KOBO_HOST, TOUCH_DEV, MT_PROTOCOL, SCREEN_W, SCREEN_H, RAW_MAX_X, RAW_MAX_Y,
+SWAP_XY, INVERT_X, INVERT_Y (and optional KOBO_PORT=1023, KOBO_USER=root) from .env
+at repo root. Agent-friendly: non-interactive, fails fast if uncalibrated, bounded
+timeouts, and optional --json output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import shlex
+import sys
+import time
+
+from kobo_env import (
+    ABS_MT_DISTANCE,
+    ABS_MT_ORIENTATION,
+    ABS_MT_POSITION_X,
+    ABS_MT_POSITION_Y,
+    ABS_MT_PRESSURE,
+    ABS_MT_SLOT,
+    ABS_MT_TOUCH_MAJOR,
+    ABS_MT_TOUCH_MINOR,
+    ABS_MT_TRACKING_ID,
+    ABS_PRESSURE,
+    ABS_X,
+    ABS_Y,
+    BTN_TOOL_FINGER,
+    BTN_TOUCH,
+    DEFAULT_TELNET_TIMEOUT,
+    EV_ABS,
+    EV_KEY,
+    EV_SYN,
+    SYN_MT_REPORT,
+    SYN_REPORT,
+    TelnetClient,
+    bytes_to_printf_hex,
+    emit_json,
+    get_env_int,
+    get_env_str,
+    load_env,
+    pack_event,
+    require_env_keys,
+    resolve_connection,
+    validate_input_device,
+)
+
+
+def map_coords(
+    sx: int,
+    sy: int,
+    screen_w: int,
+    screen_h: int,
+    raw_max_x: int,
+    raw_max_y: int,
+    swap_xy: bool,
+    invert_x: bool,
+    invert_y: bool,
+) -> tuple[int, int]:
+    nx = sx / screen_w
+    ny = sy / screen_h
+    if invert_x:
+        nx = 1.0 - nx
+    if invert_y:
+        ny = 1.0 - ny
+    if swap_xy:
+        nx, ny = ny, nx
+    rx = max(0, min(raw_max_x, int(round(nx * raw_max_x))))
+    ry = max(0, min(raw_max_y, int(round(ny * raw_max_y))))
+    return rx, ry
+
+
+def build_tap_packets(rx: int, ry: int, protocol: str) -> tuple[bytes, bytes]:
+    if protocol.upper() == "A":
+        down = b"".join([
+            pack_event(EV_KEY, BTN_TOOL_FINGER, 1),
+            pack_event(EV_KEY, BTN_TOUCH, 1),
+            pack_event(EV_ABS, ABS_MT_TRACKING_ID, 0),
+            pack_event(EV_ABS, ABS_MT_DISTANCE, 0),
+            pack_event(EV_ABS, ABS_MT_POSITION_X, rx),
+            pack_event(EV_ABS, ABS_MT_POSITION_Y, ry),
+            pack_event(EV_ABS, ABS_MT_PRESSURE, 1),
+            pack_event(EV_ABS, ABS_X, rx),
+            pack_event(EV_ABS, ABS_Y, ry),
+            pack_event(EV_ABS, ABS_PRESSURE, 1024),
+            pack_event(EV_ABS, ABS_MT_TOUCH_MAJOR, 0),
+            pack_event(EV_ABS, ABS_MT_TOUCH_MINOR, 0),
+            pack_event(EV_ABS, ABS_MT_ORIENTATION, 0),
+            pack_event(EV_SYN, SYN_MT_REPORT, 0),
+            pack_event(EV_SYN, SYN_REPORT, 0),
+        ])
+        up = b"".join([
+            pack_event(EV_ABS, ABS_X, rx),
+            pack_event(EV_ABS, ABS_Y, ry),
+            pack_event(EV_ABS, ABS_PRESSURE, 0),
+            pack_event(EV_KEY, BTN_TOUCH, 0),
+            pack_event(EV_KEY, BTN_TOOL_FINGER, 0),
+            pack_event(EV_SYN, SYN_REPORT, 0),
+        ])
+    else:
+        down = b"".join([
+            pack_event(EV_ABS, ABS_MT_SLOT, 0),
+            pack_event(EV_ABS, ABS_MT_TRACKING_ID, 1),
+            pack_event(EV_ABS, ABS_MT_POSITION_X, rx),
+            pack_event(EV_ABS, ABS_MT_POSITION_Y, ry),
+            pack_event(EV_ABS, ABS_MT_TOUCH_MAJOR, 20),
+            pack_event(EV_ABS, ABS_MT_PRESSURE, 50),
+            pack_event(EV_KEY, BTN_TOUCH, 1),
+            pack_event(EV_SYN, SYN_REPORT, 0),
+        ])
+        up = b"".join([
+            pack_event(EV_ABS, ABS_MT_SLOT, 0),
+            pack_event(EV_ABS, ABS_MT_TRACKING_ID, -1),
+            pack_event(EV_KEY, BTN_TOUCH, 0),
+            pack_event(EV_SYN, SYN_REPORT, 0),
+        ])
+    return down, up
+
+
+def main() -> int:
+    load_env()
+
+    parser = argparse.ArgumentParser(
+        description="Send a calibrated touchscreen tap to a Kobo device via Telnet."
+    )
+    parser.add_argument("x", type=int, help="X coordinate in screenshot pixels (or raw if --raw)")
+    parser.add_argument("y", type=int, help="Y coordinate in screenshot pixels (or raw if --raw)")
+    parser.add_argument("--host", default=None, help="Override Kobo IP/host (default: KOBO_HOST from .env)")
+    parser.add_argument("--port", type=int, default=None, help="Override Telnet port (default: KOBO_PORT or 1023)")
+    parser.add_argument("--raw", action="store_true", help="Treat x, y as raw touch controller coordinates")
+    parser.add_argument("--device", default=None, help="Override touchscreen input device (default: TOUCH_DEV from .env)")
+    parser.add_argument("--protocol", choices=["A", "B", "a", "b"], default=None, help="Multi-touch protocol A or B")
+    parser.add_argument("--hold", type=float, default=0.10, help="Seconds to hold touch before lifting (default: 0.10)")
+    parser.add_argument("--timeout", type=float, default=DEFAULT_TELNET_TIMEOUT, help=f"Telnet timeout in seconds (default: {DEFAULT_TELNET_TIMEOUT})")
+    parser.add_argument("--dry-run", action="store_true", help="Print mapped coordinates without connecting")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    args = parser.parse_args()
+
+    try:
+        needed: list[str] = []
+        if args.host is None:
+            needed.append("KOBO_HOST")
+        if args.device is None:
+            needed.append("TOUCH_DEV")
+        if args.protocol is None:
+            needed.append("MT_PROTOCOL")
+        if not args.raw:
+            needed.extend(["SCREEN_W", "SCREEN_H", "RAW_MAX_X", "RAW_MAX_Y", "SWAP_XY", "INVERT_X", "INVERT_Y"])
+        if needed:
+            require_env_keys(needed)
+
+        host, port, user = resolve_connection(host=args.host, port=args.port)
+        touch_dev = validate_input_device(args.device or get_env_str("TOUCH_DEV"), "TOUCH_DEV")
+        proto = (args.protocol or get_env_str("MT_PROTOCOL")).upper()
+
+        if args.raw:
+            rx, ry = args.x, args.y
+        else:
+            rx, ry = map_coords(
+                sx=args.x,
+                sy=args.y,
+                screen_w=get_env_int("SCREEN_W", 0),
+                screen_h=get_env_int("SCREEN_H", 0),
+                raw_max_x=get_env_int("RAW_MAX_X", 0),
+                raw_max_y=get_env_int("RAW_MAX_Y", 0),
+                swap_xy=bool(get_env_int("SWAP_XY", 0)),
+                invert_x=bool(get_env_int("INVERT_X", 0)),
+                invert_y=bool(get_env_int("INVERT_Y", 0)),
+            )
+
+        if not args.dry_run:
+            down, up = build_tap_packets(rx, ry, proto)
+            qdev = shlex.quote(touch_dev)
+            with TelnetClient(host, port, user, timeout=args.timeout) as client:
+                _, rc = client.run(f"printf '{bytes_to_printf_hex(down)}' > {qdev}", timeout=args.timeout)
+                if rc != 0:
+                    raise RuntimeError(f"Failed writing touch down to {touch_dev}")
+                if args.hold > 0:
+                    time.sleep(args.hold)
+                _, rc = client.run(f"printf '{bytes_to_printf_hex(up)}' > {qdev}", timeout=args.timeout)
+                if rc != 0:
+                    raise RuntimeError(f"Failed writing touch up to {touch_dev}")
+
+        result = {
+            "ok": True,
+            "dry_run": args.dry_run,
+            "host": host,
+            "port": port,
+            "device": touch_dev,
+            "protocol": proto,
+            "raw_input": args.raw,
+            "screen": [args.x, args.y],
+            "raw": [rx, ry],
+            "hold": args.hold,
+        }
+        if args.json:
+            emit_json(result)
+        elif args.dry_run:
+            print(
+                f"[dry-run] host={host}:{port} screen=({args.x},{args.y}) -> raw=({rx},{ry}) "
+                f"protocol={proto} dev={touch_dev} hold={args.hold}s"
+            )
+        return 0
+    except Exception as exc:
+        if args.json:
+            emit_json({"ok": False, "error": str(exc)}, stream=sys.stderr)
+        else:
+            print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
