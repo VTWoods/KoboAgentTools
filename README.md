@@ -96,3 +96,10 @@ Injects a calibrated touchscreen tap (or long-press with `--hold`) at screenshot
 | `SCREEN_W`, `SCREEN_H` | Screenshot PNG dimensions in pixels. |
 | `RAW_MAX_X`, `RAW_MAX_Y` | Touch controller maximum raw X and Y values. |
 | `SWAP_XY`, `INVERT_X`, `INVERT_Y` | Axis transform flags (`0` or `1`) from screenshot space to raw touch space. |
+
+## License
+
+Copyright (C) 2026 Mike Woods
+
+KoboAgentTools is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)**. See [LICENSE](LICENSE) for the full text.
+
